@@ -11,81 +11,17 @@ library(clusterProfiler)
 library(org.Hs.eg.db)
 library(enrichplot)
 
-#' Resolve script/project/data/output paths
-#'
-#' get_paths() determines the script directory and computes the
-#' project root, data root, output directory, and plots directory.
-#'
-#' Returns a named list: `script_dir`, `project_root`, `data_root`,
-#' `output_dir`, `plots_dir`.
-#'
-#' Function start: get_paths
-get_paths <- function() {
-  args <- commandArgs(trailingOnly = FALSE)
-  file_arg <- grep("--file=", args, value = TRUE)
-  script_dir <- NULL
-  if (length(file_arg) > 0) {
-    script_dir <- dirname(normalizePath(sub("^--file=", "", file_arg), winslash = "/"))
-  }
-  if (is.null(script_dir)) {
-    source_file <- tryCatch(sys.frames()[[1]]$ofile, error = function(e) NULL)
-    if (!is.null(source_file)) {
-      script_dir <- dirname(normalizePath(source_file, winslash = "/"))
-    }
-  }
-  if (is.null(script_dir) && requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
-    script_dir <- dirname(normalizePath(rstudioapi::getActiveDocumentContext()$path, winslash = "/"))
-  }
-  if (is.null(script_dir)) {
-    script_dir <- getwd()
-  }
-
-  project_root <- normalizePath(file.path(script_dir, ".."), winslash = "/")
-  data_root <- normalizePath(file.path(project_root, "data", "lab_data"), winslash = "/")
-  if (!dir.exists(data_root)) {
-    candidates <- c(
-      file.path(getwd(), "scRNAseq_lab"),
-      file.path(getwd(), "repos", "scRNAseq_lab"),
-      file.path(getwd(), "..", "repos", "scRNAseq_lab")
-    )
-    for (cand in candidates) {
-      cand <- tryCatch(normalizePath(cand, winslash = "/"), error = function(e) NULL)
-      if (!is.null(cand) && dir.exists(file.path(cand, "data", "lab_data"))) {
-        project_root <- cand
-        data_root <- file.path(project_root, "data", "lab_data")
-        break
-      }
-    }
-  }
-
-  if (!dir.exists(data_root)) {
-    stop("Data directory not found: ", data_root, "\nscript_dir=", script_dir, "\nproject_root=", project_root)
-  }
-
-  output_dir <- file.path(project_root, "lab_data_analysis", "output", "seurat_pipe")
-  plots_dir <- file.path(output_dir, "plots")
-  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-  dir.create(plots_dir, recursive = TRUE, showWarnings = FALSE)
-
-  list(
-    script_dir = script_dir,
-    project_root = project_root,
-    data_root = data_root,
-    output_dir = output_dir,
-    plots_dir = plots_dir
-  )
-# close function
+# Increase future globals size for Seurat parallel operations
+# This avoids errors when Seurat exports large objects internally during SCTransform/FindMarkers
+options(future.globals.maxSize = 8 * 1024^3)
+if (requireNamespace("future", quietly = TRUE)) {
+  future::plan("sequential")
 }
 
-# End of get_paths
-
-# Resolve paths via helper
-paths <- get_paths()
-script_dir <- paths$script_dir
-project_root <- paths$project_root
-data_root <- paths$data_root
-output_dir <- paths$output_dir
-plots_dir <- paths$plots_dir
+# Paths
+data_root <- file.path("/Users/noagaon/Desktop/repos/scRNAseq_lab/data/lab_data")
+output_dir <- file.path("/Users/noagaon/Desktop/repos/scRNAseq_lab/output")
+plots_dir <- file.path("/Users/noagaon/Desktop/repos/scRNAseq_lab/output")
 
 sample_paths <- list(
   "NE-PL7" = file.path(data_root, "NE-PL7", "filtered_feature_bc_matrix"),
@@ -99,20 +35,53 @@ seurat_list <- lapply(names(sample_paths), function(sample_name) {
     stop("Data directory not found: ", data_path)
   }
 
+# Load 10X data
   message("Loading sample: ", sample_name)
   counts <- Read10X(data.dir = data_path)
+
+# CreateSeuratObject
   obj <- CreateSeuratObject(counts = counts, project = sample_name, min.cells = 3, min.features = 200)
   obj$sample <- sample_name
   obj
 })
 names(seurat_list) <- names(sample_paths)
 
+if (!requireNamespace("glmGamPoi", quietly = TRUE)) {
+  message("glmGamPoi not found; attempting installation via BiocManager.")
+  if (!requireNamespace("BiocManager", quietly = TRUE)) {
+    install.packages("BiocManager")
+  }
+  BiocManager::install("glmGamPoi", ask = FALSE, update = FALSE)
+}
+
+if (requireNamespace("glmGamPoi", quietly = TRUE)) {
+  message("Using glmGamPoi for SCTransform to reduce memory and speed up glm fitting.")
+  sc_transform_method <- "glmGamPoi"
+  sc_transform_vst_flavor <- "v2"
+} else {
+  message("glmGamPoi installation failed or package not available; falling back to Seurat's default SCTransform method.")
+  message("Continuing with SCTransform using method = 'poisson' and vst.flavor = 'v1'.")
+  sc_transform_method <- "poisson"
+  sc_transform_vst_flavor <- "v1"
+}
+
+
+# Error: vector memory limit of 24.0 Gb reached, see mem.maxVSize() - where am I getting this? SCTransform
+# (probably from glmGamPoi's internal use of large vectors during model fitting on large datasets)
+
 # QC and SCTransform on each sample
 seurat_list <- lapply(seurat_list, function(obj) {
   obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^MT-")
-  obj <- subset(obj, subset = nFeature_RNA > 200 & nFeature_RNA < 6000 & percent.mt < 15)
+  obj <- subset(obj, subset = nFeature_RNA > 200 & nFeature_RNA < 4000 & percent.mt < 15)
   
-  obj <- SCTransform(obj, vars.to.regress = "percent.mt", verbose = FALSE)
+  obj <- SCTransform(
+    obj,
+    vars.to.regress = "percent.mt",
+    method = sc_transform_method,
+    vst.flavor = sc_transform_vst_flavor,
+    verbose = FALSE,
+    conserve.memory = TRUE
+  )
   obj
 })
 
